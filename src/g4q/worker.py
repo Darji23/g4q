@@ -80,21 +80,36 @@ class Runner:
 
     # ------------------------------------------------------------ getting a GPU
     def allocate(self):
-        job, gpu, unknown, told = self.job, self.job["gpu"], 0, False
+        """Ask for each wanted GPU in turn, then again every `every_minutes`, until one is free."""
+        job, unknown, told = self.job, 0, False
+        gpus = list(job.get("gpus") or [job["gpu"]])
         self.release_leftover()
-        job["session"] = "g4q-%d-%04x" % (self.id, random.getrandbits(16))
+        job.update(session="g4q-%d-%04x" % (self.id, random.getrandbits(16)), endpoint=None,
+                   gpu=" or ".join(gpus))
         store.save(job)  # so a restarted worker can find the GPU if we die here
         while True:
             self.wait(0)
+            began = time.time()
             before = colab.sessions()
-            result, message = colab.new(job["session"], gpu)
             job["tries"] += 1
-            if result == "ok":
-                return
-            if result == "no_access":
-                raise Failed("Colab says this account cannot use a %s: %s" % (gpu, message))
-            if result == "timeout":
-                self.check_stray(before, gpu)
+            for gpu in list(gpus):
+                result, message = colab.new(job["session"], gpu)
+                if result == "ok":
+                    job.update(gpu=gpu, endpoint=next(
+                        (s[1] for s in colab.sessions() or [] if s[0] == job["session"]), None))
+                    store.save(job)
+                    return
+                if result == "no_access":
+                    gpus.remove(gpu)
+                    if not gpus:
+                        raise Failed("Colab says this account cannot use a %s: %s" % (gpu, message))
+                    store.event(job, "this account cannot use a %s, so only %s from now on"
+                                % (gpu, " or ".join(gpus)))
+                if result == "timeout":
+                    self.check_stray(before, gpu)
+                if result in ("sign_in", "offline", "limited"):
+                    break  # the next GPU would get the same answer
+                self.wait(0)
             unknown = unknown + 1 if result == "unknown" else 0
             if unknown >= 5:
                 raise Failed("Colab kept refusing: " + message)
@@ -102,10 +117,13 @@ class Runner:
                 notify("g4q needs you to sign in", "Run `colab usage` in a terminal")
                 told = True
             note = {"sign_in": "sign-in expired: run `colab usage`, then it continues",
-                    "offline": "no connection to Colab"}.get(result, "no %s free" % gpu)
-            if result == "unknown":
-                note = "unexpected reply: " + message
-            pause = job["every_minutes"] * MINUTE * random.uniform(0.9, 1.1)
+                    "offline": "no connection to Colab",
+                    "limited": "Colab says we ask too often; slowing down",
+                    "unknown": "unexpected reply: " + message,
+                    }.get(result, "no %s free" % " or ".join(gpus))
+            # Counted from the start of the request, which itself can take half a minute.
+            pause = job["every_minutes"] * MINUTE * (5 if result == "limited" else 1)
+            pause = max(5 * MINUTE / 60, began + pause - time.time())
             job["next_try"] = time.time() + pause
             self.state("PENDING", note)
             self.wait(pause)
@@ -132,15 +150,23 @@ class Runner:
         name = self.job.get("session")
         if not name:
             return
-        for pause in (3, 10, 30, 0):
-            if colab.stop(name):
+        for pause in (3, 10, 30) + (60,) * 30 + (0,):
+            if self.stopped(name):
                 store.event(self.job, "GPU released")
-                self.job["session"] = None
+                self.job.update(session=None, endpoint=None)
                 store.save(self.job)
                 return
             time.sleep(pause * MINUTE / 60)
         store.event(self.job, "WARNING: GPU may still be on. Run: colab stop -s " + name)
         notify("Job %d: the GPU may still be on" % self.id, "Run: colab stop -s " + name)
+
+    def stopped(self, name):
+        """Stop the session, and check with the server that it is really gone."""
+        ok, endpoint = colab.stop(name), self.job.get("endpoint")
+        for listed, e, _ in colab.sessions() or []:
+            if listed == name or (endpoint and e == endpoint):
+                ok = colab.stop(e)
+        return ok
 
     # ------------------------------------------------------------ starting a job
     def send(self, local, remote):
@@ -179,7 +205,9 @@ class Runner:
 
         def previous(out):
             with tarfile.open(fileobj=out, mode="w|") as t:
-                t.add(self.path("outputs"), "outputs")
+                for name in store.RESULTS:
+                    if os.path.isdir(self.path(name)):
+                        t.add(self.path(name), name)
 
         self.send_pieces("g4q_in", code)
         if job["attempt"] > 1 and os.path.isdir(self.path("outputs")):
@@ -193,15 +221,18 @@ class Runner:
                     raise SetupFailed("installing requirements was interrupted")
                 raise Failed("installing requirements failed; see `g4q log %d`" % self.id)
         cfg = {k: job[k] for k in ("script", "args", "hours", "sync_minutes", "attempt")}
-        cfg.update(tick=float(os.environ.get("G4Q_TICK", "10")), part=colab.PART)
+        cfg.update(linger_minutes=job.get("linger_minutes", 30), extra_mb=job.get("extra_mb", 2000),
+                   tick=float(os.environ.get("G4Q_TICK", "10")), part=colab.PART)
         store.write_json(self.run_dir("job.json"), cfg)
         self.send(self.run_dir("job.json"), "/content/g4q_job.json")
         if os.path.exists(self.path("secrets.json")):
             self.send(self.path("secrets.json"), "/content/g4q_secrets.json")
+        here = os.path.dirname(__file__)
+        if job["script"].endswith(".ipynb"):
+            self.send(os.path.join(here, "remote_notebook.py"), "/content/g4q_notebook.py")
         self.wait(0)
         with open(self.run_dir("exec.log"), "w") as log:
-            self.process = colab.start_script(
-                job["session"], os.path.join(os.path.dirname(__file__), "remote_job.py"), log)
+            self.process = colab.start_script(job["session"], os.path.join(here, "remote_job.py"), log)
         self.state("RUNNING", "")
 
     # ------------------------------------------------------- following a running job
@@ -211,16 +242,20 @@ class Runner:
         return store.read_json(file) if ok else None
 
     def fetch_parts(self, name, last):
-        """Fetch new parts, and the newest local one again because it may have grown."""
+        """Fetch new parts, and the newest local one again because it may have grown.
+
+        Returns whether everything up to part `last` is here.
+        """
         have = len(store.parts(self.id, name, self.job["attempt"]))
         for i in range(max(0, have - 1), last + 1):
             part = "%s.%05d" % (name, i)
             if not colab.download(self.job["session"], "/content/g4q/" + part,
                                   self.run_dir(part))[0]:
-                return
+                return False
+        return True
 
     def fetch_outputs(self, sync):
-        """Download one version of outputs/, check it, then swap it into place."""
+        """Download one version of the results, check it, then swap it into place."""
         tmp = self.path("incoming")
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
@@ -241,11 +276,14 @@ class Runner:
             return False
         with tarfile.open(tar) as t:
             t.extractall(tmp, filter="data")
-        shutil.rmtree(self.path("outputs.old"), ignore_errors=True)
-        if os.path.isdir(self.path("outputs")):
-            os.rename(self.path("outputs"), self.path("outputs.old"))
-        os.rename(os.path.join(tmp, "outputs"), self.path("outputs"))
-        shutil.rmtree(self.path("outputs.old"), ignore_errors=True)
+        for name in store.RESULTS:
+            old = self.path(name + ".old")
+            shutil.rmtree(old, ignore_errors=True)
+            if os.path.isdir(self.path(name)):
+                os.rename(self.path(name), old)
+            if os.path.isdir(os.path.join(tmp, name)):
+                os.rename(os.path.join(tmp, name), self.path(name))
+            shutil.rmtree(old, ignore_errors=True)
         shutil.rmtree(tmp)
         self.job["sync_version"] = sync["version"]
         self.job["synced"] = time.time()
@@ -273,7 +311,9 @@ class Runner:
                     raise SetupFailed("the script could not be started")
                 gone = gone + 1 if alive is False else 0
                 if gone >= 3:
-                    raise Lost("Colab ended the session")
+                    raise Lost("the session is gone: Colab ended it, or the script finished while "
+                               "this Mac was away and the GPU was released after waiting %g minutes"
+                               % self.job.get("linger_minutes", 30))
                 if misses >= 3:
                     self.state("RUNNING", "cannot reach Colab; the job itself keeps going"
                                if alive is None else "waiting for news from the job")
@@ -297,23 +337,38 @@ class Runner:
             self.wait(POLL)
 
     def finish(self, status):
-        sync = status["sync"]
-        for pause in (10, 60, 180, 0):
-            if not sync or sync["version"] == self.job["sync_version"] or self.fetch_outputs(sync):
-                if status["sync_error"]:
-                    break
-                return status["exit"]
-            self.wait(pause * MINUTE / 60)
-        if status["sync_error"]:
-            store.event(self.job, "Colab could not package outputs/ (%s). To rescue files by hand: "
-                        "colab ssh -s %s, then cd /content/work/outputs"
-                        % (status["sync_error"], self.job["session"]))
-        self.job["exit"] = status["exit"]
-        self.state("HELD", "the script ended (exit code %s) but its results did not fully "
-                   "download. THE GPU IS STILL ON. Run `g4q fetch %d` to try again, or "
-                   "`g4q cancel %d` to give up" % (status["exit"], self.id, self.id))
-        notify("Job %d needs you: the GPU is still on" % self.id, "Run: g4q fetch %d" % self.id)
-        return None
+        """Collect everything, for at most `linger_minutes`: an idle GPU costs money."""
+        code, sync, error = status["exit"], status["sync"], status["sync_error"]
+        self.job["exit"] = code
+        if status.get("skipped"):
+            store.event(self.job, "WARNING: not brought back, over the `extra_mb` limit: "
+                        + ", ".join(status["skipped"]))
+        if error:
+            store.event(self.job, "Colab could not package the results (%s). To rescue files by hand: "
+                        "colab ssh -s %s, then cd /content/work" % (error, self.job["session"]))
+        minutes = self.job.get("linger_minutes", 30)
+        deadline, tries = time.time() + minutes * MINUTE, 0
+        while True:
+            colab.upload(self.job["session"], self.run_dir("job.json"), "/content/g4q/keep")
+            logs = self.fetch_parts("log", status["log"])
+            self.fetch_parts("metrics", status["metrics"])
+            files = not sync or sync["version"] == self.job["sync_version"] or self.fetch_outputs(sync)
+            if logs and files and not error:
+                return code
+            tries += 1
+            if time.time() >= deadline or self.alive() is False:
+                raise Failed("the script ended with exit code %s, but its results could not be "
+                             "fully downloaded before the GPU was released" % code)
+            if tries == 3 or error:
+                self.state("HELD", "the script ended (exit code %s) but its results are not fully "
+                           "downloaded. THE GPU IS STILL ON, for at most %g minutes. `g4q fetch %d` "
+                           "tries again now, `g4q cancel %d` gives up" % (code, minutes, self.id, self.id))
+                if tries == 3 or tries == 1:
+                    notify("Job %d: results are not downloading" % self.id, "The GPU is still on")
+            pause = time.time() + (10 if tries < 3 else 60) * MINUTE / 60
+            while time.time() < pause and not store.marked(self.id, "fetch"):
+                self.wait(min(1, max(0, pause - time.time())))
+            store.unmark(self.id, "fetch")
 
     def watch_costs(self):
         """Warn once if the GPU sits idle or the compute units are about to run out."""
@@ -355,10 +410,8 @@ class Runner:
         while True:
             try:
                 code = self.once()
-                if code is None:
-                    return  # HELD: the GPU stays on until you decide
                 if code == 0:
-                    self.state("COMPLETED", "results in " + self.path("outputs"))
+                    self.state("COMPLETED", "results in " + self.path())
                 else:
                     self.state("FAILED", "the script ended with exit code %d" % code)
             except Cancelled:
@@ -378,11 +431,28 @@ class Runner:
                 self.process.kill()
             if self.job["state"] != "PENDING":
                 break
+        self.write_logs()
         self.job["ended"] = time.time()
         store.save(self.job)
         if os.path.exists(self.path("secrets.json")):
             os.remove(self.path("secrets.json"))
         notify("Job %d %s" % (self.id, self.job["state"]), self.job["note"])
+
+    def write_logs(self):
+        """Leave the whole output, and the error if there was one, as plain files."""
+        text = store.read_parts(self.id, "log")
+        if self.job["attempt"]:
+            with open(self.path("output.log"), "w") as f:
+                f.write(text)
+        if self.job["state"] != "FAILED":
+            return
+        at = text.rfind("Traceback (most recent call last)")
+        last = text[at:] if at >= 0 else "\n".join(text.splitlines()[-50:])
+        with open(self.path("events.log"), errors="replace") as f:
+            events = f.read()
+        with open(self.path("errors.log"), "w") as f:
+            f.write("%s\n\n--- last error or output of the script ---\n%s\n\n--- what g4q did ---\n%s"
+                    % (self.job["note"], last.rstrip(), events))
 
     def again(self, reason, allowed):
         if allowed:
@@ -392,8 +462,7 @@ class Runner:
 
 
 def next_job():
-    todo = [j for j in store.all_jobs() if j["state"] in store.ACTIVE or (
-        j["state"] == "HELD" and (store.marked(j["id"], "fetch") or store.marked(j["id"], "cancel")))]
+    todo = [j for j in store.all_jobs() if j["state"] in store.ACTIVE]
     return min(todo, key=lambda j: (j["state"] == "PENDING", j["id"]), default=None)
 
 
@@ -401,6 +470,9 @@ def main():
     lock = store.try_lock(block_seconds=5)
     if not lock:
         return  # another worker is already on it
+    lock.truncate(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
     while job := next_job():
         Runner(job).run()
 

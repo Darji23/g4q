@@ -53,11 +53,11 @@ if a[0] == "usage":
 elif a[0] == "version":
     print("Version: fake")
 elif a[0] == "new":
-    if take("deny"):
+    if take("deny") or take("deny_" + opt("--gpu")):
         sys.exit("[colab] Allocation refused (precondition failed). This can mean too many active sessions")
     if take("http503"):
         sys.exit("[colab] Backend returned HTTP 503 while allocating G4. If this is")
-    if flag("reject"):
+    if flag("reject") or flag("reject_" + opt("--gpu")):
         sys.exit("[colab] Backend rejected accelerator 'G4'. You may not have quota")
     if take("stray"):
         open(os.path.join(F, "extra"), "w").write("gpu-stray")
@@ -76,7 +76,9 @@ elif a[0] == "sessions":
     if not current and not flag("extra"):
         print("[colab] No active sessions found on server.")
 elif a[0] == "stop":
-    if current != opt("-s"):
+    if take("bad_stop"):
+        sys.exit("requests.exceptions.ConnectionError: Max retries exceeded")
+    if opt("-s") not in (current, "gpu-abc") or not current:
         sys.exit("[colab] Session not found.")
     kill_vm()
     os.remove(SESSION)
@@ -88,7 +90,7 @@ elif a[0] == "upload":
     shutil.copy(a[3], a[4].replace("/content", VM))
 elif a[0] == "download":
     src = a[3].replace("/content", VM)
-    if not os.path.exists(src) or (flag("no_sync") and "/sync." in src):
+    if not os.path.exists(src) or (flag("no_sync") and "/sync." in src) or (flag("no_log") and "/log." in src):
         sys.exit("[colab] Download failed: File or directory not found")
     shutil.copy(src, a[4])
     if "/sync." in src and take("corrupt"):

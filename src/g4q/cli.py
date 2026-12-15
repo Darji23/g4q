@@ -1,6 +1,8 @@
 """Command line for g4q."""
 import argparse
+import ast
 import fnmatch
+import json
 import os
 import plistlib
 import re
@@ -19,7 +21,7 @@ TEMPLATE = """\
 
 script = "train.py"
 args = []                          # for example ["--epochs", "3"]
-gpu = "G4"                         # G4, L4, T4, A100 or H100
+gpu = "G4"                         # G4, L4, T4, A100 or H100. "A100,L4" takes whichever is free first
 requirements = ""                  # for example "requirements.txt"
 
 # NAMES of API keys your script needs. Values come from your terminal or .env.
@@ -29,14 +31,21 @@ secrets = []                       # for example ["HF_TOKEN"]
 exclude = []                       # for example ["data", "*.ckpt"]
 
 hours = 0                          # stop the script after this many hours; 0 = no limit
-every_minutes = 5                  # how often to ask for a GPU
-sync_minutes = 15                  # how often outputs/ is copied to your Mac; 0 = only at the end
+every_minutes = 1                  # how often to ask for a GPU
+sync_minutes = 15                  # how often results are copied to your Mac; 0 = only at the end
+extra_mb = 2000                    # limit for files the script makes outside outputs/
+
+# The GPU is released as soon as the results are on your Mac. If your Mac is asleep when
+# the script ends, the GPU waits this many minutes for it, then releases itself.
+linger_minutes = 30
 
 # If Colab ends the session early, start again this many times, with the last
-# copy of outputs/ put back. Only useful if your script resumes from outputs/.
+# copy of the results put back. Only useful if your script resumes from them.
 retries = 0
 """
 DEFAULTS = tomllib.loads(TEMPLATE)
+GPUS = ("G4", "L4", "T4", "A100", "H100")
+INTERACTIVE = re.compile(r"drive\.mount|files\.upload|userdata\.get|(?<![\w.])input\(")
 SKIP = [".git", ".venv", "venv", "__pycache__", "node_modules", "outputs", ".env", ".env.*",
         ".DS_Store", ".ipynb_checkpoints", "*.pem", "id_rsa", "id_ed25519"]
 PLIST = os.path.expanduser("~/Library/LaunchAgents/com.g4q.queue.plist")
@@ -68,19 +77,67 @@ def read_config(folder):
     return cfg
 
 
-def find_secrets(names, folder):
-    """Take each key from the environment, or else from the project's .env file."""
-    values, env_file = {}, os.path.join(folder, ".env")
-    if os.path.exists(env_file):
+def find_secrets(names, folders):
+    """Take each key from the environment, or else from a .env file in one of the folders."""
+    values = {}
+    for env_file in (os.path.join(d, ".env") for d in folders):
+        if not os.path.exists(env_file):
+            continue
         with open(env_file) as f:
             for line in f:
                 m = re.match(r"\s*(?:export\s+)?(\w+)\s*=\s*(.*?)\s*$", line)
                 if m:
-                    values[m[1]] = m[2].strip("\"'")
+                    values.setdefault(m[1], m[2].strip("\"'"))
     found = {n: os.environ.get(n) or values.get(n) for n in names}
     missing = [n for n, v in found.items() if not v]
     if missing:
         die("no value for %s. Add it to .env or export it first" % ", ".join(missing))
+    return found
+
+
+def source(file):
+    """The Python code in a script or notebook, as a list of separately parseable pieces."""
+    with open(file, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if not file.endswith(".ipynb"):
+        return [text]
+    try:
+        nb = json.loads(text)
+        cells = nb["cells"]
+        language = nb.get("metadata", {}).get("kernelspec", {}).get("language", "python")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        die("%s is not a valid notebook" % file)
+    if language.lower() != "python":
+        die("%s is a %s notebook; only Python ones can run" % (file, language))
+    code = ["".join(c.get("source", "")) for c in cells if c.get("cell_type") == "code"]
+    return [re.sub(r"(?m)^(\s*)[!%].*$", r"\1pass", c) for c in code]
+
+
+def local_imports(script):
+    """Files and packages next to the script that it imports, directly or through each other."""
+    folder, found, todo = os.path.dirname(script), [], [script]
+    while todo:
+        names = set()
+        for code in source(todo.pop()):
+            try:
+                tree = ast.parse(code)
+            except (SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names |= {n.name.split(".")[0] for n in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    names.add(node.module.split(".")[0])
+        for name in sorted(names):
+            path = os.path.join(folder, name)
+            if os.path.isdir(path):
+                files = [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs if f.endswith(".py")]
+            else:
+                path += ".py"
+                files = [path] if os.path.isfile(path) else []
+            if files and path != script and path not in found:
+                found.append(path)
+                todo += files
     return found
 
 
@@ -100,7 +157,7 @@ def pack(file, folder, script, extra, exclude):
         else:
             t.add(script, os.path.basename(script))
         for f in extra:
-            t.add(f, os.path.basename(f))
+            t.add(f, os.path.basename(os.path.normpath(f)), filter=keep)
 
 
 def cmd_init(_):
@@ -116,26 +173,43 @@ def cmd_submit(a):
     cfg = read_config(folder)
     if cfg is None and not a.script:
         die("give a script, or run `g4q init` in your project first")
-    whole = bool(a.project) or cfg is not None  # else: send just the one script
     opt = dict(DEFAULTS, **(cfg or {}))
-    for key in ("gpu", "requirements", "hours", "every_minutes", "sync_minutes", "retries"):
+    for key in ("gpu", "requirements", "hours", "every_minutes", "sync_minutes", "retries", "linger_minutes"):
         if getattr(a, key) is not None:
             opt[key] = getattr(a, key)
     if a.script:
         opt.update(script=a.script, args=a.args)
-    secrets = find_secrets(dict.fromkeys(opt["secrets"] + a.secret), folder)
-    script = os.path.join(folder, opt["script"])
+    script = os.path.abspath(os.path.join(folder, os.path.expanduser(opt["script"])))
     inside = os.path.relpath(script, folder)
+    # Send the whole folder if it is a g4q project, else just the script and what it imports.
+    whole = bool(a.project) or (cfg is not None and not inside.startswith(".."))
+    secrets = find_secrets(dict.fromkeys(opt["secrets"] + a.secret), [folder, os.path.dirname(script)])
     if whole and inside.startswith(".."):
         die("the script must be inside " + folder)
     req = os.path.join(folder, opt["requirements"]) if opt["requirements"] else None
-    for f in [script, req] + a.file:
+    for f in [script, req]:
         if f and not os.path.isfile(f):
             die("file not found: " + f)
-    if not script.endswith(".py"):
-        die("only .py scripts can be queued. The README shows how to run notebooks and .sh files")
-    if opt["gpu"].upper() not in ("G4", "L4", "T4", "A100", "H100"):
-        die("unknown GPU " + opt["gpu"])
+    for f in a.file:
+        if not os.path.exists(f):
+            die("file not found: " + f)
+    if not script.endswith((".py", ".ipynb")):
+        die("only .py and .ipynb files can run. The README shows how to run .sh files")
+    if script.endswith(".ipynb") and opt["args"]:
+        die("a notebook cannot take arguments")
+    gpus = list(dict.fromkeys(g.strip().upper() for g in opt["gpu"].split(",") if g.strip()))
+    for g in gpus or [opt["gpu"]]:
+        if g not in GPUS:
+            die("unknown GPU '%s'. Known: %s" % (g, ", ".join(GPUS)))
+    asks = sorted({m.rstrip("(") for code in source(script) for m in INTERACTIVE.findall(code)})
+    if asks:
+        print("Note: %s needs you in a browser, so it will probably fail in a queued job. Send "
+              "files with -f, and API keys with -s." % ", ".join(asks))
+    extra = a.file + ([] if whole else local_imports(script))
+    if extra:
+        print("Sending with it: " + ", ".join(os.path.basename(os.path.normpath(f)) for f in extra))
+    if opt["linger_minutes"] < 1 or opt["extra_mb"] < 0:
+        die("linger_minutes must be at least 1, and extra_mb cannot be negative")
     if opt["every_minutes"] < 1 or opt["sync_minutes"] < 0 or opt["hours"] < 0 or opt["retries"] < 0:
         die("every_minutes must be at least 1, and the other numbers cannot be negative")
     if not shutil.which(colab.BIN):
@@ -146,7 +220,7 @@ def cmd_submit(a):
 
     n = store.new_id()
     try:
-        pack(store.path(n, "in.tar.gz"), folder if whole else None, script, a.file, opt["exclude"])
+        pack(store.path(n, "in.tar.gz"), folder if whole else None, script, extra, opt["exclude"])
         size = os.path.getsize(store.path(n, "in.tar.gz")) / 1e6
         if size > 2000:
             die("that is %.0f MB of code and data. Use `exclude`, and download big data "
@@ -160,7 +234,8 @@ def cmd_submit(a):
         raise
     store.save(dict(
         id=n, script=inside if whole else os.path.basename(script), args=opt["args"],
-        project=os.path.basename(folder) if whole else "", gpu=opt["gpu"].upper(),
+        project=os.path.basename(folder) if whole else "", gpu=" or ".join(gpus),
+        gpus=gpus, linger_minutes=opt["linger_minutes"], extra_mb=opt["extra_mb"],
         requirements=bool(req), hours=opt["hours"], every_minutes=opt["every_minutes"],
         sync_minutes=opt["sync_minutes"], retries=opt["retries"], state="PENDING",
         note="queued", submitted=time.time(), session=None, attempt=0, tries=0,
@@ -171,12 +246,19 @@ def cmd_submit(a):
     if size > 100:
         print("That is a big upload. Use `exclude` in %s if it has files the job does not need."
               % CONFIG)
+    return n
+
+
+def cmd_run(a):
+    a.id, a.follow = cmd_submit(a), True
+    print("Ctrl-C stops watching, not the job. To stop the job: g4q cancel %d" % a.id)
+    cmd_log(a)
 
 
 def describe(job):
     if job["state"] == "PENDING" and job["tries"]:
         left = max(0, job.get("next_try", 0) - time.time())
-        return "%s (try %d, next in %d min)" % (job["note"], job["tries"], round(left / 60))
+        return "%s (try %d, next in %d s)" % (job["note"], job["tries"], left)
     if job["state"] == "RUNNING" and not job["note"]:
         rows = store.metrics(job["id"], 4000)
         if rows and "gpu" in rows[-1]:
@@ -200,27 +282,34 @@ def cmd_list(_):
 
 def cmd_log(a):
     need(a.id)
-    with open(store.path(a.id, "events.log")) as f:
-        print(f.read(), end="")
-    print("-" * 60)
-    shown = 0
+    live = a.follow and sys.stdout.isatty()
+    shown = {"events": 0, "log": 0}
     while True:
         # Check the state first, so the last lines are never missed.
-        ended = need(a.id)["state"] not in store.ACTIVE
-        text = store.read_parts(a.id, "log")
-        sys.stdout.write(text[shown:])
+        job = need(a.id)
+        over = job["state"] not in store.ACTIVE and (job.get("ended") or not store.worker_alive())
+        with open(store.path(a.id, "events.log"), "a+", errors="replace") as f:
+            f.seek(0)
+            texts = {"events": f.read(), "log": store.read_parts(a.id, "log")}
+        for name, text in texts.items():
+            new = text[shown[name]:]
+            if new:
+                sys.stdout.write(("\r\033[K" if live else "") + new)
+            shown[name] = len(text)
+        if live and job["state"] == "PENDING":
+            sys.stdout.write("\r\033[K" + describe(job))
         sys.stdout.flush()
-        shown = len(text)
-        if ended or not a.follow:
+        if over or not a.follow:
             break
         time.sleep(2)
-    job = need(a.id)
     print("-" * 60 + "\n%s  %s" % (job["state"], describe(job)))
+    if over:
+        print("Everything from this job is in " + store.path(a.id))
 
 
 def cmd_cancel(a):
     job = need(a.id)
-    if job["state"] not in store.ACTIVE + ("HELD",):
+    if job["state"] not in store.ACTIVE:
         die("job %d is already %s" % (a.id, job["state"]))
     store.mark(a.id, "cancel")
     worker.start()
@@ -303,6 +392,21 @@ def cmd_monitor(a):
     monitor.serve(a.port, not a.no_browser)
 
 
+def options(s):
+    s.add_argument("-p", "--project", metavar="FOLDER", help="send this folder (default: this one, if it has g4q.toml)")
+    s.add_argument("-f", "--file", action="append", default=[], help="extra file or folder to send (repeatable)")
+    s.add_argument("-r", "--requirements", help="requirements file to install first")
+    s.add_argument("-s", "--secret", action="append", default=[], metavar="NAME", help="API key to pass, by name (repeatable)")
+    s.add_argument("--gpu", help="G4 (default), L4, T4, A100 or H100; A100,L4 takes whichever is free first")
+    s.add_argument("--hours", type=float, help="stop the script after this many hours")
+    s.add_argument("--every", type=float, dest="every_minutes", metavar="MIN", help="minutes between requests for a GPU (default 1)")
+    s.add_argument("--sync", type=float, dest="sync_minutes", metavar="MIN", help="minutes between copies of the results (default 15)")
+    s.add_argument("--retries", type=int, help="restarts allowed if Colab ends the session (default 0)")
+    s.add_argument("--linger", type=float, dest="linger_minutes", metavar="MIN", help="if your Mac is asleep when the script ends, release the GPU after this long (default 30)")
+    s.add_argument("script", nargs="?")
+    s.add_argument("args", nargs=argparse.REMAINDER, help="passed to your script")
+
+
 def parser():
     p = argparse.ArgumentParser(prog="g4q", description="A SLURM-style queue and monitor for Google Colab GPUs.")
     sub = p.add_subparsers(dest="cmd", metavar="COMMAND", required=True)
@@ -313,18 +417,8 @@ def parser():
         return s
 
     add("init", cmd_init, "create g4q.toml in this folder")
-    s = add("submit", cmd_submit, "queue a job; put g4q options before the script name")
-    s.add_argument("-p", "--project", metavar="FOLDER", help="send this folder (default: this one, if it has g4q.toml)")
-    s.add_argument("-f", "--file", action="append", default=[], help="extra file to send (repeatable)")
-    s.add_argument("-r", "--requirements", help="requirements file to install first")
-    s.add_argument("-s", "--secret", action="append", default=[], metavar="NAME", help="API key to pass, by name (repeatable)")
-    s.add_argument("--gpu", help="G4 (default), L4, T4, A100 or H100")
-    s.add_argument("--hours", type=float, help="stop the script after this many hours")
-    s.add_argument("--every", type=float, dest="every_minutes", metavar="MIN", help="minutes between requests for a GPU (default 5)")
-    s.add_argument("--sync", type=float, dest="sync_minutes", metavar="MIN", help="minutes between copies of outputs/ (default 15)")
-    s.add_argument("--retries", type=int, help="restarts allowed if Colab ends the session (default 0)")
-    s.add_argument("script", nargs="?")
-    s.add_argument("args", nargs=argparse.REMAINDER, help="passed to your script")
+    options(add("run", cmd_run, "queue a .py or .ipynb file and watch it; put g4q options before the file name"))
+    options(add("submit", cmd_submit, "queue a job without watching it; put g4q options before the file name"))
     add("list", cmd_list, "show all jobs")
     s = add("log", cmd_log, "show a job's history and output")
     s.add_argument("id", type=int)

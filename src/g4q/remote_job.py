@@ -7,7 +7,12 @@ disconnect, sleep and come back without losing anything:
 status.json       heartbeat, how many parts exist, exit code
 log.00000 ...     the script's output
 metrics.00000 ... one JSON line per GPU sample
-sync.<v>.00000    version <v> of outputs/, as a tar cut into pieces
+sync.<v>.00000    version <v> of the results, as a tar cut into pieces
+
+The results are outputs/ plus every other file the script created or changed:
+files/ holds those from the working folder, content/ those from /content.
+
+If nobody collects the results in time, the VM releases itself (see `linger`).
 """
 import glob
 import hashlib
@@ -21,10 +26,12 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.request
 
 ROOT = os.environ.get("G4Q_ROOT", "/content")
 DIR = os.path.join(ROOT, "g4q")
 WORK = os.path.join(ROOT, "work")
+IGNORE = {"__pycache__", "node_modules", "venv", "sample_data", "drive"}
 
 
 class Parts:
@@ -98,6 +105,61 @@ def unpack(prefix, dest):
         os.remove(p)
 
 
+def stamp(path):
+    s = os.stat(path)
+    return s.st_size, s.st_mtime_ns
+
+
+def loose_files():
+    """Map archive name -> path, for regular files that are not in outputs/."""
+    found = {}
+    for folder, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in IGNORE and not d.startswith(".")
+                   and os.path.join(folder, d) not in (DIR, os.path.join(WORK, "outputs"))]
+        for path in (os.path.join(folder, f) for f in files):
+            if os.path.isfile(path) and not os.path.islink(path):
+                inside = path.startswith(WORK + os.sep)
+                found[os.path.join("files" if inside else "content",
+                                   os.path.relpath(path, WORK if inside else ROOT))] = path
+    return found
+
+
+def restore():
+    """Put the results of the previous attempt back where they came from."""
+    tmp = os.path.join(DIR, "prev")
+    os.makedirs(tmp)
+    unpack(os.path.join(ROOT, "g4q_prev"), tmp)
+    for name, dest in (("outputs", os.path.join(WORK, "outputs")), ("files", WORK), ("content", ROOT)):
+        if os.path.isdir(os.path.join(tmp, name)):
+            shutil.copytree(os.path.join(tmp, name), dest, dirs_exist_ok=True)
+    shutil.rmtree(tmp)
+
+
+def release_vm():
+    """What google.colab.runtime.unassign() does, without needing a browser tab."""
+    for _ in range(10):
+        try:
+            url = "http://%s/unassign" % os.environ["TBE_RUNTIME_ADDR"]
+            urllib.request.urlopen(urllib.request.Request(url, method="POST"), timeout=30).close()
+            return
+        except (OSError, KeyError) as e:
+            print("could not release the VM:", repr(e), flush=True)
+            time.sleep(30)
+
+
+def linger(minutes):
+    """Wait for the Mac to collect the results and stop this VM; if it never does, stop it here.
+
+    The Mac touches g4q/keep while it is collecting, so a slow download is not cut off.
+    """
+    last, keep = time.time(), os.path.join(DIR, "keep")
+    while time.time() < last + minutes * 60:
+        time.sleep(min(5, minutes * 60))
+        if os.path.exists(keep):
+            last = max(last, os.stat(keep).st_mtime)
+    release_vm()
+
+
 def gpu_sample():
     """One reading from nvidia-smi, plus the VM's own memory."""
     row = {"t": round(time.time(), 1)}
@@ -126,11 +188,12 @@ def gpu_sample():
 
 
 class Job:
-    def __init__(self, cfg, secrets):
+    def __init__(self, cfg, secrets, original):
+        self.original = original  # files that were there before the script
         self.cfg, self.lock, self.sync_lock = cfg, threading.Lock(), threading.Lock()
         self.secrets = secrets
         self.log, self.metrics = Parts("log"), Parts("metrics")
-        self.status = {"beat": 0, "exit": None, "sync": None, "sync_error": None}
+        self.status = {"beat": 0, "exit": None, "sync": None, "sync_error": None, "skipped": []}
         self.seen, self.done = None, threading.Event()
 
     def publish(self, **changes):
@@ -146,12 +209,33 @@ class Job:
             self.metrics.write(json.dumps(gpu_sample()) + "\n")
             self.publish(beat=self.status["beat"] + 1)
 
+    def extra(self):
+        """New or changed files outside outputs/, smallest first, up to the size limit."""
+        new, skipped, room = {}, [], self.cfg["extra_mb"] * 1e6
+        sizes = {}
+        for name, path in loose_files().items():
+            try:
+                now = stamp(path)
+            except OSError:
+                continue  # a temporary file that just went away
+            if self.original.get(name) != now:
+                sizes[name] = now[0]
+                new[name] = path
+        for name in sorted(new, key=sizes.get):
+            room -= sizes[name]
+            if room < 0:
+                skipped.append("%s (%.0f MB)" % (name, sizes[name] / 1e6))
+                del new[name]
+        return new, skipped
+
     def sync(self):
-        """Publish a new version of outputs/ if anything in it changed."""
+        """Publish a new version of the results if anything in them changed."""
         with self.sync_lock:
             try:
                 files = [os.path.join(d, f) for d, _, fs in os.walk("outputs") for f in fs]
-                now = sorted((f, os.stat(f).st_size, os.stat(f).st_mtime_ns) for f in files)
+                extra, skipped = self.extra()
+                now = sorted((f, *stamp(f)) for f in files + list(extra.values()))
+                self.status["skipped"] = skipped[:20]
                 if now == self.seen:
                     return
                 version = (self.status["sync"] or {"version": 0})["version"] + 1
@@ -159,6 +243,8 @@ class Job:
                 try:
                     with tarfile.open(fileobj=out, mode="w|") as t:
                         t.add("outputs")
+                        for name, path in extra.items():
+                            t.add(path, name)
                 finally:
                     out.close()
                 self.seen = now
@@ -201,10 +287,17 @@ class Job:
         child_env = dict(os.environ, **self.secrets)
         # The notebook's plot backend does not exist outside the notebook.
         child_env.update(PYTHONUNBUFFERED="1", MPLBACKEND="Agg",
-                         G4Q_ATTEMPT=str(self.cfg["attempt"]))
+                         G4Q_ATTEMPT=str(self.cfg["attempt"]), G4Q_SECRETS=",".join(self.secrets))
+        script = self.cfg["script"]
+        command = [sys.executable, "-u", script] + self.cfg["args"]
+        if script.endswith(".ipynb"):
+            child_env["MPLBACKEND"] = "module://matplotlib_inline.backend_inline"
+            copy = os.path.basename(script)[:-len(".ipynb")] + ".executed.ipynb"
+            command = [sys.executable, "-u", os.path.join(ROOT, "g4q_notebook.py"), script,
+                       os.path.abspath(os.path.join("outputs", copy))]
         self.metrics.write(json.dumps(gpu_sample()) + "\n")
         self.publish()
-        p = subprocess.Popen([sys.executable, "-u", self.cfg["script"]] + self.cfg["args"],
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=child_env, start_new_session=True)
 
@@ -242,11 +335,17 @@ def main():
     os.makedirs(DIR)
     os.makedirs(WORK, exist_ok=True)
     unpack(os.path.join(ROOT, "g4q_in"), WORK)
-    if glob.glob(os.path.join(ROOT, "g4q_prev.[0-9]*")):
-        unpack(os.path.join(ROOT, "g4q_prev"), WORK)
+    prev = glob.glob(os.path.join(ROOT, "g4q_prev.[0-9]*"))
+    original = {name: stamp(path) for name, path in loose_files().items() if path not in prev}
+    if prev:
+        restore()
     os.chdir(WORK)
     os.makedirs("outputs", exist_ok=True)
-    Job(cfg, secrets).run()
+    job = Job(cfg, secrets, original)
+    try:
+        job.run()
+    finally:
+        linger(cfg["linger_minutes"])
 
 
 if __name__ == "__main__":

@@ -254,7 +254,7 @@ async function refresh() {
   try {
     const s = await (await fetch("/api/state")).json();
     $("live").textContent = "";
-    const active = s.jobs.some(j => ["PENDING", "SETUP", "RUNNING"].includes(j.state));
+    const active = s.jobs.some(j => ["PENDING", "SETUP", "RUNNING", "HELD"].includes(j.state));
     $("queue").replaceChildren(s.worker ? "Queue running" : active ? "▲ Queue stopped. Run: g4q start" : "Queue idle");
     const a = s.account;
     $("units").replaceChildren(...(a ? [el("b", {}, a.balance.toFixed(1)), " compute units",

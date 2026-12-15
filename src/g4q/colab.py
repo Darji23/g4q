@@ -12,14 +12,15 @@ PART = 20 * 1000 * 1000  # the CLI holds a whole file in memory, so send 20 MB p
 
 SIGN_IN = "authorize colab-cli"
 NO_ACCESS = re.compile(r"Backend rejected accelerator|unsupported value")
-BUSY = re.compile(r"Allocation refused|Backend returned HTTP 5\d\d|Too Many Requests")
+BUSY = re.compile(r"Allocation refused|Backend returned HTTP 5\d\d")
+LIMITED = re.compile(r"Too Many Requests")
 TIMED_OUT = re.compile(r"Allocation request .* timed out|ReadTimeout", re.S)
 OFFLINE = re.compile(r"ConnectionError|ConnectTimeout|Max retries exceeded|NameResolution"
                      r"|TransportError|nodename nor servname|Connection aborted")
 
 
 def env():
-    return dict(os.environ, COLUMNS="250", COLAB_CLI_ASSIGN_RETRIES="1",
+    return dict(os.environ, COLUMNS="250", COLAB_CLI_ASSIGN_RETRIES="0",
                 COLAB_CLI_REQUEST_TIMEOUT="300")
 
 
@@ -50,13 +51,13 @@ def sessions():
 def new(session, gpu):
     """Ask for a GPU. Returns (result, message).
 
-    result: ok, busy, offline, timeout, sign_in, no_access or unknown
+    result: ok, busy, limited, offline, timeout, sign_in, no_access or unknown
     """
     ok, out = run("new", "-s", session, "--gpu", gpu, timeout=1500)
     if ok:
         return "ok", ""
     for result, found in (("sign_in", SIGN_IN in out), ("no_access", NO_ACCESS.search(out)),
-                          ("busy", BUSY.search(out)), ("timeout", TIMED_OUT.search(out)),
+                          ("limited", LIMITED.search(out)), ("busy", BUSY.search(out)), ("timeout", TIMED_OUT.search(out)),
                           ("offline", OFFLINE.search(out))):
         if found:
             return result, last_line(out)

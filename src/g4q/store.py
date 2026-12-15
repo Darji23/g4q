@@ -5,6 +5,9 @@ events.log    what the queue did
 in.tar.gz     the copy of your code taken at submit
 run<N>/       log and GPU metrics of attempt N, in small numbered parts
 outputs/      your results, refreshed while the job runs
+files/        other files the script made in its folder (content/: in /content)
+output.log    everything the script printed, written when the job ends
+errors.log    why it failed and the last error, only if it failed
 """
 import fcntl
 import glob
@@ -14,7 +17,8 @@ import time
 
 HOME = os.path.abspath(os.path.expanduser(os.environ.get("G4Q_HOME", "~/.g4q")))
 JOBS = os.path.join(HOME, "jobs")
-ACTIVE = ("PENDING", "SETUP", "RUNNING")
+ACTIVE = ("PENDING", "SETUP", "RUNNING", "HELD")
+RESULTS = ("outputs", "files", "content")
 
 
 def init():

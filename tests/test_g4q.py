@@ -70,15 +70,11 @@ class Env:
             time.sleep(0.05)
 
     def kill_worker(self):
-        out = subprocess.run(["pgrep", "-f", "g4q _worker"], capture_output=True, text=True).stdout
-        for pid in out.split():
-            try:
-                with open("/proc/%s/environ" % pid) as f:
-                    mine = "G4Q_HOME=%s\0" % self.home in f.read()
-                if mine:
-                    os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
+        try:
+            os.kill(int((self.home / "lock").read_text()), signal.SIGKILL)
+        except (OSError, ValueError):
+            return
+        time.sleep(0.2)
 
     def gpu_free(self):
         return not (self.fake / "session").exists()
@@ -142,7 +138,7 @@ def test_lost_connection_does_not_lose_anything(e):
     e.until_true(lambda: "line 1" in e.g4q("log", 1))
     e.flag("offline")
     time.sleep(1.5)
-    assert "cannot reach Colab" in e.job()["note"]
+    e.until_true(lambda: "cannot reach Colab" in e.job()["note"])
     (e.fake / "offline").unlink()
     e.until("COMPLETED")
     out = e.g4q("log", 1)
@@ -201,7 +197,7 @@ def test_session_lost_without_retries_fails_but_keeps_last_copy(e):
     e.g4q("submit", "--sync", "0.005")
     e.until_true(lambda: (e.home / "jobs/1/outputs/a").exists())
     (e.fake / "session").unlink()
-    assert "ended the session" in e.until("FAILED")["note"]
+    assert "session is gone" in e.until("FAILED")["note"]
     assert e.file("outputs", "a").exists()
 
 
@@ -217,7 +213,7 @@ def test_frozen_machine_is_noticed(e):
 def test_failed_download_holds_the_gpu_until_fetch(e):
     e.flag("no_sync")
     e.script("open('outputs/a', 'w').write('x')")
-    e.g4q("submit")
+    e.g4q("submit", "--linger", "1000")
     assert "STILL ON" in e.until("HELD")["note"] and not e.gpu_free()
     (e.fake / "no_sync").unlink()
     e.g4q("fetch", 1)
@@ -313,7 +309,7 @@ def test_errors_that_should_stop_at_once(e):
 def test_bad_input_is_refused_before_anything_starts(e):
     assert "file not found" in e.g4q("submit", ok=False)
     e.script("x", "run.sh")
-    assert "only .py" in e.g4q("submit", "run.sh", ok=False)
+    assert "only .py and .ipynb" in e.g4q("submit", "run.sh", ok=False)
     (e.project / "g4q.toml").write_text("scirpt = 'a'\n")
     assert "unknown setting 'scirpt'" in e.g4q("submit", ok=False)
     (e.project / "g4q.toml").unlink()
@@ -361,3 +357,150 @@ def test_autostart_file(e, monkeypatch):
     from g4q import cli
     data = plistlib.loads(plistlib.dumps(cli.plist()))
     assert data["ProgramArguments"][-3:] == ["-m", "g4q", "_worker"] and data["RunAtLoad"]
+
+
+def notebook(e, *cells, name="nb.ipynb", **meta):
+    import nbformat.v4 as v4
+    nb = v4.new_notebook(cells=[v4.new_code_cell(textwrap.dedent(c)) for c in cells], metadata=meta)
+    (e.project / name).write_text(json.dumps(nb))
+
+
+def test_run_leaves_the_project_untouched_and_brings_everything_back(e):
+    (e.project / "g4q.toml").unlink()
+    (e.project / "helper.py").write_text("import deeper; X = deeper.X")
+    (e.project / "deeper.py").write_text("X = 'sibling import'")
+    (e.project / "unrelated.py").write_text("")
+    e.script("""
+        import os, helper
+        print(helper.X, sorted(os.listdir(".")))
+        os.makedirs("ckpt"); open("ckpt/model.pt", "w").write("weights")
+        open("../absolute.csv", "w").write("1,2")
+        open("outputs/a", "w").write("x")
+    """, "one.py")
+    before = {p: p.stat().st_mtime_ns for p in e.project.rglob("*")}
+    out = e.g4q("run", e.project / "one.py")
+    assert {p: p.stat().st_mtime_ns for p in e.project.rglob("*")} == before
+    assert "sibling import ['deeper.py', 'helper.py', 'one.py', 'outputs']" in out
+    assert "GPU released" in out and "Everything from this job is in" in out
+    assert e.file("files", "ckpt", "model.pt").read_text() == "weights"
+    assert e.file("content", "absolute.csv").read_text() == "1,2"
+    assert sorted(os.listdir(e.file("files"))) == ["ckpt"] and os.listdir(e.file("content")) == ["absolute.csv"]
+    assert e.file("outputs", "a").exists() and "sibling import" in e.file("output.log").read_text()
+    assert not e.file("errors.log").exists() and e.gpu_free()
+
+
+def test_notebook_runs_with_live_output_and_plots(e):
+    notebook(e, "!echo from the shell", "import sys; print('to stderr', file=sys.stderr); 40 + 2",
+             "import matplotlib.pyplot as plt; plt.plot([1, 2]); plt.show()", "open('made.txt', 'w').write('x');",
+             kernelspec={"name": "only-on-my-mac", "display_name": "x", "language": "python"})
+    e.g4q("run", "nb.ipynb")
+    log = e.file("output.log").read_text()
+    assert e.job()["state"] == "COMPLETED", log
+    assert "from the shell" in log and "to stderr" in log and "42" in log and "cell 4 of 4" in log
+    assert "image/png" in e.file("outputs", "nb.executed.ipynb").read_text()
+    assert e.file("files", "made.txt").exists()
+
+
+def test_notebook_error_is_stored_and_secrets_are_hidden(e):
+    notebook(e, "import os; print('before', os.environ['HF_TOKEN'])", "def f(): return 1 / 0\nf()", "print('never')")
+    (e.project / ".env").write_text("HF_TOKEN=hf_abcdef123")
+    e.g4q("run", "-s", "HF_TOKEN", "nb.ipynb")
+    assert "exit code 1" in e.job()["note"]
+    errors, copy = e.file("errors.log").read_text(), e.file("outputs", "nb.executed.ipynb").read_text()
+    assert "ZeroDivisionError" in errors and "exit code 1" in errors and "\x1b" not in errors
+    assert "before [hidden]" in copy and "ZeroDivisionError" in copy and "hf_abcdef123" not in copy
+    assert "never" not in e.file("output.log").read_text() and e.gpu_free()
+
+
+def test_time_limit_stops_a_notebook(e):
+    notebook(e, "import time; time.sleep(60)")
+    e.g4q("submit", "--hours", "0.001", "nb.ipynb")
+    e.until("FAILED", seconds=30)
+    assert "time limit" in e.file("output.log").read_text()
+
+
+def test_bad_notebooks_are_refused(e):
+    (e.project / "x.ipynb").write_text("not json")
+    assert "not a valid notebook" in e.g4q("submit", "x.ipynb", ok=False)
+    notebook(e, "1", kernelspec={"name": "ir", "display_name": "R", "language": "R"})
+    assert "only Python" in e.g4q("submit", "nb.ipynb", ok=False)
+
+
+def test_takes_whichever_gpu_is_free_first(e):
+    e.script("print('hi')")
+    e.flag("reject_H100")
+    e.flag("deny_A100", 1000)
+    e.flag("deny_L4", 2)
+    e.g4q("submit", "--gpu", "h100,A100,l4")
+    job = e.until("COMPLETED")
+    assert job["gpu"] == "L4" and job["tries"] == 3
+    assert "cannot use a H100" in e.events() and "no A100 or L4 free" in e.events()
+    assert (e.fake / "calls").read_text().count("--gpu H100") == 1
+    assert "unknown GPU 'B200'" in e.g4q("submit", "--gpu", "L4,B200", ok=False)
+
+
+def test_asks_every_60_seconds_by_default(e):
+    e.script("print('hi')")
+    e.flag("deny", 10000)
+    e.env["G4Q_MINUTE"] = "60"  # real time
+    e.g4q("submit")
+    e.until_true(lambda: e.job()["tries"] == 1)
+    e.until_true(lambda: "next_try" in e.job())
+    assert 50 < e.job()["next_try"] - time.time() <= 60
+
+
+def test_gpu_is_released_when_results_never_download(e):
+    e.flag("no_sync")
+    e.script("open('outputs/a', 'w').write('x')")
+    e.g4q("submit", "--linger", "20")
+    assert "could not be fully downloaded" in e.until("FAILED")["note"] and e.gpu_free()
+
+
+def test_missing_log_counts_as_not_downloaded(e):
+    e.flag("no_log")
+    e.script("print('precious')")
+    e.g4q("submit", "--linger", "1000")
+    e.until("HELD")
+    (e.fake / "no_log").unlink()
+    e.g4q("fetch", 1)
+    e.until("COMPLETED")
+    assert "precious" in e.file("output.log").read_text()
+
+
+def test_release_is_retried(e):
+    e.flag("bad_stop", 4)
+    e.script("print('hi')")
+    e.g4q("submit")
+    e.until("COMPLETED")
+    assert e.gpu_free() and "may still be on" not in e.events()
+
+
+def test_vm_releases_itself_when_the_mac_is_away(e):
+    import http.server
+    import threading
+    asked = threading.Event()
+
+    class Backend(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/unassign"
+            asked.set()
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    e.env["TBE_RUNTIME_ADDR"] = "127.0.0.1:%d" % server.server_port
+    e.script("import time; time.sleep(3)")
+    with (e.project / "g4q.toml").open("a") as f:
+        f.write("linger_minutes = 1\n")
+    e.g4q("submit")
+    e.until("RUNNING")
+    e.kill_worker()  # the same as a closed lid: nobody is watching
+    job = e.fake / "vm" / "g4q_job.json"
+    assert json.loads(job.read_text())["linger_minutes"] == 1
+    assert not asked.wait(10)  # still waiting for the Mac
+    assert asked.wait(65)
+    server.shutdown()
