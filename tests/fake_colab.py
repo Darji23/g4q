@@ -53,11 +53,12 @@ if a[0] == "usage":
 elif a[0] == "version":
     print("Version: fake")
 elif a[0] == "new":
-    if take("deny") or take("deny_" + opt("--gpu")):
+    gpu = opt("--gpu") or "CPU"
+    if take("deny") or take("deny_" + gpu):
         sys.exit("[colab] Allocation refused (precondition failed). This can mean too many active sessions")
     if take("http503"):
         sys.exit("[colab] Backend returned HTTP 503 while allocating G4. If this is")
-    if flag("reject") or flag("reject_" + opt("--gpu")):
+    if flag("reject") or flag("reject_" + gpu):
         sys.exit("[colab] Backend rejected accelerator 'G4'. You may not have quota")
     if take("stray"):
         open(os.path.join(F, "extra"), "w").write("gpu-stray")
@@ -68,9 +69,12 @@ elif a[0] == "new":
     os.makedirs(VM)
     with open(SESSION, "w") as f:
         f.write(opt("-s"))
+    with open(os.path.join(F, "hardware"), "w") as f:
+        f.write(gpu)
 elif a[0] == "sessions":
     if current:
-        print("[%s] gpu-abc | Hardware: G4 | Shape: STANDARD | Variant: GPU" % current)
+        hardware = open(os.path.join(F, "hardware")).read() if flag("hardware") else "G4"
+        print("[%s] gpu-abc | Hardware: %s | Shape: STANDARD | Variant: GPU" % (current, hardware))
     if flag("extra"):
         print("[?] gpu-stray | Hardware: G4 | Shape: STANDARD | Variant: GPU")
     if not current and not flag("extra"):
@@ -105,4 +109,6 @@ elif a[0] == "exec":
         f.write(str(p.pid))
     if flag("drop"):
         sys.exit("RuntimeError: Connection was lost.")
-    sys.exit(p.wait())
+    code = p.wait()
+    print(open(os.path.join(F, "vm.log")).read())
+    sys.exit(code)

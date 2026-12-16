@@ -81,7 +81,7 @@ class Runner:
     # ------------------------------------------------------------ getting a GPU
     def allocate(self):
         """Ask for each wanted GPU in turn, then again every `every_minutes`, until one is free."""
-        job, unknown, told = self.job, 0, False
+        job, unknown, told, errors = self.job, 0, False, 0
         gpus = list(job.get("gpus") or [job["gpu"]])
         self.release_leftover()
         job.update(session="g4q-%d-%04x" % (self.id, random.getrandbits(16)), endpoint=None,
@@ -92,6 +92,7 @@ class Runner:
             began = time.time()
             before = colab.sessions()
             job["tries"] += 1
+            answers = {}
             for gpu in list(gpus):
                 result, message = colab.new(job["session"], gpu)
                 if result == "ok":
@@ -105,7 +106,10 @@ class Runner:
                         raise Failed("Colab says this account cannot use a %s: %s" % (gpu, message))
                     store.event(job, "this account cannot use a %s, so only %s from now on"
                                 % (gpu, " or ".join(gpus)))
-                if result == "timeout":
+                else:
+                    answers[gpu] = {"error": message, "refused": "refused", "timeout": "no answer in time",
+                                    }.get(result, result)
+                if result in ("timeout", "error"):
                     self.check_stray(before, gpu)
                 if result in ("sign_in", "offline", "limited"):
                     break  # the next GPU would get the same answer
@@ -113,6 +117,12 @@ class Runner:
             unknown = unknown + 1 if result == "unknown" else 0
             if unknown >= 5:
                 raise Failed("Colab kept refusing: " + message)
+            errors = errors + 1 if result == "error" else 0
+            if errors == 5:
+                self.warn("colab_errors", "Colab keeps answering with an error. Open "
+                          "https://colab.research.google.com once with the same Google account and "
+                          "accept its terms. If the same GPU works there, it is a known problem of the "
+                          "CLI: https://github.com/googlecolab/google-colab-cli/issues/282")
             if result == "sign_in" and not told:
                 notify("g4q needs you to sign in", "Run `colab usage` in a terminal")
                 told = True
@@ -120,7 +130,8 @@ class Runner:
                     "offline": "no connection to Colab",
                     "limited": "Colab says we ask too often; slowing down",
                     "unknown": "unexpected reply: " + message,
-                    }.get(result, "no %s free" % " or ".join(gpus))
+                    }.get(result, "no GPU yet; Colab's answer: "
+                          + ", ".join("%s %s" % a for a in answers.items()))
             # Counted from the start of the request, which itself can take half a minute.
             pause = job["every_minutes"] * MINUTE * (5 if result == "limited" else 1)
             pause = max(5 * MINUTE / 60, began + pause - time.time())
@@ -129,15 +140,17 @@ class Runner:
             self.wait(pause)
 
     def check_stray(self, before, gpu):
-        """After a timeout the GPU may exist without us knowing its name.
+        """After a timeout or a server error the GPU may exist without us knowing its name.
 
         It could also be a notebook you just opened, so never stop it; but do
         not ask for more GPUs on top of it either.
         """
-        known = {endpoint for _, endpoint, _ in before or []}
+        if before is None:
+            return  # we cannot tell what is new
+        known = {endpoint for _, endpoint, _ in before}
         for name, endpoint, hardware in colab.sessions() or []:
             if name == "?" and hardware == gpu and endpoint not in known:
-                raise Failed("a request timed out and a new %s is running. If it is not yours, "
+                raise Failed("a request got no clear answer and a new %s is running. If it is not yours, "
                              "run `colab stop -s %s`, then submit again" % (gpu, endpoint))
 
     def release_leftover(self):

@@ -21,7 +21,7 @@ TEMPLATE = """\
 
 script = "train.py"
 args = []                          # for example ["--epochs", "3"]
-gpu = "G4"                         # G4, L4, T4, A100 or H100. "A100,L4" takes whichever is free first
+gpu = "CPU"                        # CPU, T4, L4, G4, A100 or H100. "A100,L4" takes whichever is free first
 requirements = ""                  # for example "requirements.txt"
 
 # NAMES of API keys your script needs. Values come from your terminal or .env.
@@ -44,7 +44,7 @@ linger_minutes = 30
 retries = 0
 """
 DEFAULTS = tomllib.loads(TEMPLATE)
-GPUS = ("G4", "L4", "T4", "A100", "H100")
+GPUS = ("CPU", "T4", "L4", "G4", "A100", "H100")
 INTERACTIVE = re.compile(r"drive\.mount|files\.upload|userdata\.get|(?<![\w.])input\(")
 SKIP = [".git", ".venv", "venv", "__pycache__", "node_modules", "outputs", ".env", ".env.*",
         ".DS_Store", ".ipynb_checkpoints", "*.pem", "id_rsa", "id_ed25519"]
@@ -397,7 +397,7 @@ def options(s):
     s.add_argument("-f", "--file", action="append", default=[], help="extra file or folder to send (repeatable)")
     s.add_argument("-r", "--requirements", help="requirements file to install first")
     s.add_argument("-s", "--secret", action="append", default=[], metavar="NAME", help="API key to pass, by name (repeatable)")
-    s.add_argument("--gpu", help="G4 (default), L4, T4, A100 or H100; A100,L4 takes whichever is free first")
+    s.add_argument("--gpu", help="CPU (default), T4, L4, G4, A100 or H100; A100,L4 takes whichever is free first")
     s.add_argument("--hours", type=float, help="stop the script after this many hours")
     s.add_argument("--every", type=float, dest="every_minutes", metavar="MIN", help="minutes between requests for a GPU (default 1)")
     s.add_argument("--sync", type=float, dest="sync_minutes", metavar="MIN", help="minutes between copies of the results (default 15)")

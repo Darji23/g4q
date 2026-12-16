@@ -20,7 +20,7 @@ class Env:
         self.home, self.fake, self.project = tmp / "home", tmp / "fake", tmp / "my project"
         self.fake.mkdir()
         self.project.mkdir()
-        (self.project / "g4q.toml").write_text('script = "train.py"\n')
+        (self.project / "g4q.toml").write_text('script = "train.py"\ngpu = "G4"\n')
         self.env = dict(os.environ, G4Q_HOME=str(self.home), FAKE=str(self.fake), G4Q_POLL="0.2",
                         G4Q_MINUTE="0.1", G4Q_TICK="0.2", PYTHONPATH=os.path.join(HERE, "..", "src"),
                         G4Q_COLAB=os.path.join(HERE, "fake_colab.py"))
@@ -108,7 +108,7 @@ def test_waits_for_a_gpu_then_runs_in_order(e):
     e.until("COMPLETED", n=2)
     assert e.file("outputs", "model.txt").read_text() == "weights"
     log = e.g4q("log", 1)
-    assert "imported ['--epochs', '3'] False" in log and "no G4 free" in log
+    assert "imported ['--epochs', '3'] False" in log and "Colab's answer: G4 refused" in log
     assert e.job(2)["started"] > e.job(1)["started"]
     assert e.gpu_free()
 
@@ -288,6 +288,15 @@ def test_temporary_errors(e):
     e.flag("bad_upload", 4)
     e.g4q("submit")
     assert e.until("COMPLETED")["setup_failures"] == 1
+    assert "Colab's answer: G4 HTTP 503" in e.events() and "WARNING" not in e.events()
+
+
+def test_repeated_server_errors_give_a_hint_once(e):
+    e.script("print('hi')")
+    e.flag("http503", 8)
+    e.g4q("submit")
+    assert e.until("COMPLETED")["tries"] == 9
+    assert e.events().count("same Google account") == 1
 
 
 def test_errors_that_should_stop_at_once(e):
@@ -434,7 +443,7 @@ def test_takes_whichever_gpu_is_free_first(e):
     e.g4q("submit", "--gpu", "h100,A100,l4")
     job = e.until("COMPLETED")
     assert job["gpu"] == "L4" and job["tries"] == 3
-    assert "cannot use a H100" in e.events() and "no A100 or L4 free" in e.events()
+    assert "cannot use a H100" in e.events() and "Colab's answer: A100 refused, L4 refused" in e.events()
     assert (e.fake / "calls").read_text().count("--gpu H100") == 1
     assert "unknown GPU 'B200'" in e.g4q("submit", "--gpu", "L4,B200", ok=False)
 
@@ -504,3 +513,36 @@ def test_vm_releases_itself_when_the_mac_is_away(e):
     assert not asked.wait(10)  # still waiting for the Mac
     assert asked.wait(65)
     server.shutdown()
+
+
+def test_cpu_is_the_default(e):
+    (e.project / "g4q.toml").unlink()
+    e.script("print('hi')")
+    e.g4q("run", "train.py")
+    assert e.job()["gpu"] == "CPU" and e.job()["state"] == "COMPLETED"
+    assert "--gpu" not in (e.fake / "calls").read_text() and e.gpu_free()
+    e.g4q("run", "--gpu", "T4", "train.py")
+    assert e.job(2)["gpu"] == "T4" and "--gpu T4" in (e.fake / "calls").read_text()
+
+
+def run_check(e, name):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "..", "checks", "check_%s.py" % name)],
+                       env=e.env, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("hardware", ["CPU", "T4", "L4", "G4", "A100"])
+def test_checks_connect_print_and_disconnect(e, hardware):
+    code, out = run_check(e, hardware.lower())
+    assert code == 0 and "RESULT %s: OK" % hardware in out, out
+    assert "CPU    :" in out and "Disconnected" in out and e.gpu_free()
+    calls = (e.fake / "calls").read_text()
+    assert ("--gpu " + hardware in calls) == (hardware != "CPU") and calls.count("new -s") == 1
+
+
+def test_check_reports_colabs_answer(e):
+    e.flag("http503", 1)
+    code, out = run_check(e, "a100")
+    assert code == 1 and "HTTP 503" in out and "issues/282" in out and "RESULT A100: FAILED" in out
+    e.flag("bad_stop", 2)
+    assert run_check(e, "t4")[0] == 0 and e.gpu_free()

@@ -22,13 +22,14 @@ After changing g4q's code: `uv tool install --reinstall ./g4q`
 ## Run a file
 
 ```bash
-g4q run train.py                        # or: g4q run ~/anywhere/notebook.ipynb
+g4q run train.py                        # on a CPU; or: g4q run ~/anywhere/notebook.ipynb
 g4q run --gpu A100 train.py --epochs 3  # g4q options first, then the file and its arguments
 g4q run --gpu A100,L4,G4 train.py       # takes whichever is free first, asking in this order
-g4q run -r requirements.txt -f data.csv train.py
+g4q run --gpu T4 -r requirements.txt -f data.csv train.py
 ```
 
-GPUs: `G4` (default), `L4`, `T4`, `A100`, `H100`, if your Colab plan has them.
+Without `--gpu` it runs on a CPU machine. GPUs: `T4`, `L4`, `G4`, `A100`, `H100`, if your
+Colab plan has them.
 
 `run` shows the output live; Ctrl-C stops watching, not the job. `submit` is the same
 without watching. `.py` files next to yours that it imports are sent too. Send data files
@@ -67,7 +68,7 @@ Options for `run` and `submit`, always before the file name:
 
 | Option | What it does | Default |
 |---|---|---|
-| `--gpu NAME[,NAME]` | GPU to ask for, or several in order | `G4` |
+| `--gpu NAME[,NAME]` | GPU to ask for, or several in order | `CPU` |
 | `-r`, `--requirements FILE` | Install these packages first | none |
 | `-f`, `--file PATH` | Also send this file or folder (repeatable) | none |
 | `-p`, `--project FOLDER` | Send this whole folder; the file name is then relative to it | none |
@@ -152,7 +153,8 @@ subprocess.run(["bash", "run.sh"], check=True)
 
 | Problem | What g4q does |
 |---|---|
-| No GPU free | Waits, and asks again every 60 seconds (`--every MIN` changes it) |
+| Colab gives no GPU | Shows Colab's answer and asks again every 60 seconds (`--every MIN` changes it) |
+| Colab answers `HTTP 503` 5 times in a row | Keeps asking, and notifies you. See below |
 | Mac sleeps or goes offline while a job runs | The job keeps running; g4q catches up later |
 | Mac sleeps while waiting for a GPU | Waiting pauses until it wakes |
 | Sign-in expires | Notifies you and waits for `colab usage` |
@@ -166,6 +168,23 @@ subprocess.run(["bash", "run.sh"], check=True)
 
 A `HELD` job still uses compute units. `g4q fetch ID` tries again at once, `g4q cancel ID` gives up.
 
+## Checking the connection
+
+When a GPU does not connect, test it alone, without the queue or your script:
+
+```bash
+python3 checks/check_cpu.py       # also: check_t4.py, check_l4.py, check_g4.py, check_a100.py
+```
+
+Each one asks Colab once, prints the machine's CPU, memory and GPU (or Colab's exact
+answer), deletes the runtime, and checks that it is gone. **Connecting uses a small amount
+of compute units.**
+
+| Result | Meaning |
+|---|---|
+| CPU works, GPUs answer `HTTP 503` | Sign-in and setup are fine. Open [Colab](https://colab.research.google.com) once with the same account and accept its terms. If the GPU works there but not here, it is a [known problem of the CLI](https://github.com/googlecolab/google-colab-cli/issues/282) |
+| CPU fails too | Sign-in, connection or account problem: run `g4q doctor` |
+
 ## The code
 
 | File | Job |
@@ -176,5 +195,6 @@ A `HELD` job still uses compute units. `g4q fetch ID` tries again at once, `g4q 
 | `remote_notebook.py` | Runs a notebook inside Colab |
 | `monitor.py`, `monitor.html` | Dashboard, only reachable from your own computer |
 | `store.py`, `cli.py` | Job files, commands |
+| `checks/` | One connection test for each kind of machine |
 
 Run the tests with `uv run pytest`. They use a simulated Colab, so they cost nothing.
